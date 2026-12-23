@@ -589,8 +589,8 @@ quel que soit son intérêt.
   `../COORDINATION.md`) : `REPORT_WEBHOOKS` porte un webhook par
   application (`RUBIN_RAPPORT_WEBHOOK`, `BUTIN_RAPPORT_WEBHOOK`), `app`
   absent ou inconnu retombe sur celui de rubin. 503 tant qu'aucun des deux
-  n'est posé : c'est l'état réel en production aujourd'hui, les salons
-  Discord et les webhooks restent à créer côté `discord-bdo`.
+  n'est posé. En service depuis le 07/08/2026, une fois les deux variables
+  transportées par `deployer.sh` (`serveur/tests/test_deploiement.py`).
 - **Un site de consultation.** Le classement n'existe qu'en JSON. C'est ce qui
   fera venir les joueurs, mais il n'aura d'intérêt qu'avec de la matière à
   montrer.

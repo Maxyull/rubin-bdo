@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from ..capture import Rect
+from ..discord import DiscordAccount
 from ..reference import Catalog, Chain, Quest, QuestId, fold
 from ..references import (
     MIN_SAMPLES_PER_QUEST,
@@ -27,6 +28,13 @@ from ..references import (
     ServerHealth,
 )
 from ..upcoming import UpcomingQuest
+from ..updates import (
+    IMPORTANT,
+    NEGLIGEABLE,
+    SECONDAIRE,
+    UPDATE_HEADLINES,
+    UpdateStatus,
+)
 
 #: Les trois tranches de couverture, dans l'ordre où elles s'affichent, et la
 #: balise de couleur de chacune.
@@ -549,6 +557,99 @@ def format_link(base_url: str | None, health: ServerHealth | None) -> tuple[str,
     )
 
 
+# ------------------------------------------------------------- mise à jour
+
+#: La couleur de chaque niveau d'importance, dans l'en-tête de la fenêtre.
+#:
+#: Les mêmes trois balises que partout ailleurs, aucune couleur neuve : une
+#: mise à jour importante se lit comme une alerte, une secondaire comme un
+#: entre-deux, une négligeable comme une note de bas de page.
+UPDATE_TAGS: Final = {
+    IMPORTANT: "alerte",
+    SECONDAIRE: "moyen",
+    NEGLIGEABLE: "faible",
+}
+
+#: Ce que le bouton propose, par niveau. Plus court que le bandeau, puisqu'il
+#: est lu juste à côté de lui.
+UPDATE_BUTTONS: Final = {
+    IMPORTANT: "Mettre à jour, important",
+    SECONDAIRE: "Mettre à jour",
+    NEGLIGEABLE: "Mettre à jour, sans urgence",
+}
+
+
+def format_update_offer(
+    status: UpdateStatus | None, version: str, running: bool = False
+) -> tuple[str, str, str] | None:
+    """L'en-tête et le bouton de mise à jour : quoi lire, quoi cliquer, en quelle couleur.
+
+    Rend `None` quand il n'y a rien à proposer, ce qui couvre trois cas
+    distincts et volontairement confondus **ici** : rien de neuf, le serveur
+    n'a rien dit, ou une session mesure. Les trois donnent le même écran, une
+    fenêtre sans bouton.
+
+    ⚠️ **Jamais pendant une session**, d'où `running`. Remplacer les fichiers
+    de Rubin pendant qu'un fil mesure, c'est risquer la fin d'une quête en
+    cours pour un confort de mise à jour.
+
+    ⚠️ **Trois niveaux, trois formulations, trois couleurs.** Demandé par
+    Maxime le 07/08/2026. Répéter « une version est disponible » du même ton
+    pour un changement de reconnaissance et pour un mot corrigé use
+    l'avertissement : le jour où il compte, plus personne ne le lit. Voir
+    `UPDATE_HEADLINES` dans `updates.py`, qui porte le barème.
+    """
+    if status is None or not status.outdated or running:
+        return None
+    niveau = status.importance
+    if niveau is None:  # pragma: pas de couverture — `outdated` l'a déjà exclu
+        return None
+    entête = f"RUBIN v{version}   —   {UPDATE_HEADLINES[niveau]} : v{status.latest}"
+    return entête, UPDATE_BUTTONS[niveau], UPDATE_TAGS[niveau]
+
+
+# ------------------------------------------------------------- compte Discord
+
+#: Ce qui s'affiche sous le bouton pendant qu'on attend le retour du navigateur.
+DISCORD_WAITING: Final = "autorisez Rubin dans votre navigateur, puis revenez ici"
+
+
+def format_discord_account(
+    account: DiscordAccount | None, waiting: bool = False
+) -> tuple[str, str] | None:
+    """L'état du compte Discord : quoi écrire, de quelle couleur, ou rien.
+
+    `None` veut dire **ne touche pas à l'étiquette**, et couvre les deux cas
+    où écrire serait mentir :
+
+    - `account is None`, c'est-à-dire « on ne sait pas » : serveur injoignable,
+      point d'entrée absent, réponse illisible. Écrire « pas encore connecté »
+      là-dessus enverrait un joueur déjà rattaché refaire un rattachement qui
+      a marché, ce qui est précisément le défaut que cette fonction répare ;
+    - `waiting` et pas encore rattaché : le joueur vient de cliquer, il est en
+      train d'autoriser dans son navigateur. Remplacer la consigne
+      `DISCORD_WAITING` par « pas encore connecté » à la première réponse
+      négative lui retirerait la seule phrase qui lui dit quoi faire, une
+      seconde après le clic.
+
+    Le pseudonyme affiché est celui que le serveur a enregistré, jamais un nom
+    deviné localement : c'est celui qui apparaîtra au classement, et c'est la
+    seule chose que le joueur cherche à vérifier ici.
+    """
+    if account is None:
+        return None
+    nom = account.display_name
+    if nom is not None:
+        return (f"connecté en tant que {nom}", LINK_TAGS["connecte"])
+    if account.linked:
+        # Rattaché, mais le serveur n'a rendu aucun nom. Le dire tel quel :
+        # inventer « connecté comme vous » ne renseignerait sur rien.
+        return ("compte Discord rattaché", LINK_TAGS["connecte"])
+    if waiting:
+        return None
+    return ("pas encore connecté", LINK_TAGS["absent"])
+
+
 # ------------------------------------------------------------- classement par quête
 
 #: Ce qui s'affiche à la place du classement quand le serveur n'a rien dit.
@@ -841,16 +942,78 @@ def group_chains_by_game_order(
 
 
 def format_chain_header(chain: Chain, entries: Sequence[ListedQuest]) -> str:
-    """L'en-tête d'une chaîne repliée : son nom, et ce qui en est mesuré.
+    """L'en-tête d'une chaîne repliée : son nom, et rien d'autre.
 
-    « mesurées », jamais « terminées » : Rubin ne sait pas si le joueur a
-    fini une quête, seulement si elle a déjà été chronométrée par quelqu'un.
-    Les deux se ressemblent mais ne sont pas la même chose, contrairement au
-    « 0/104 » du jeu, qui compte la progression du joueur.
+    ⚠️ **Le décompte « 0/18 mesurées » a été retiré le 07/08/2026**, sur
+    demande de Maxime. Il était répété sur les 349 lignes de la liste, il
+    valait presque toujours zéro tant que la base est jeune, et il poussait
+    les noms longs hors de la largeur de l'arbre. Beaucoup de bruit pour une
+    information que le filtre au-dessus donne mieux, et que la pastille de
+    couleur porte déjà quête par quête.
+
+    Ce n'est pas une information perdue : `chain_is_measured` la porte
+    désormais, et le filtre s'en sert pour ne montrer que les chaînes qui ont
+    des mesures, ou que celles qui n'en ont pas.
     """
-    total = len(entries)
-    mesurées = sum(1 for entrée in entries if entrée.samples > 0)
-    return f"{chain.name}   —   {mesurées}/{total} mesurée{'s' if mesurées != 1 else ''}"
+    return chain.name
+
+
+def chain_is_measured(entries: Sequence[ListedQuest]) -> bool:
+    """Vrai si au moins une quête de cette chaîne a déjà été mesurée.
+
+    Le seuil est à **une** mesure, pas à trois comme le classement : la
+    question posée ici n'est pas « ce temps fait-il référence » mais
+    « quelqu'un est-il déjà passé par là ». Une chaîne où une seule quête a
+    été chronométrée n'est plus vierge, et c'est ce qu'un joueur cherche à
+    repérer en filtrant.
+    """
+    return any(entrée.samples > 0 for entrée in entries)
+
+
+def filter_chains(
+    sections: Sequence[tuple[Chain, tuple[ListedQuest, ...]]],
+    show_measured: bool,
+    show_unmeasured: bool,
+) -> tuple[tuple[Chain, tuple[ListedQuest, ...]], ...]:
+    """Ne garde que les chaînes demandées, sans rien réordonner.
+
+    Les deux cases sont cochées par défaut, ce qui rend la liste entière :
+    un filtre doit partir de « tout », sinon il cache des choses avant qu'on
+    ait demandé quoi que ce soit.
+
+    Les deux décochées rendent une liste vide, et c'est volontairement
+    possible : c'est un état que le joueur a explicitement demandé, et le dire
+    (voir `filter_summary`) vaut mieux que de lui réafficher tout en douce,
+    ce qui lui ferait croire que ses cases ne servent à rien.
+    """
+    return tuple(
+        (chaîne, entrées)
+        for chaîne, entrées in sections
+        if (chain_is_measured(entrées) and show_measured)
+        or (not chain_is_measured(entrées) and show_unmeasured)
+    )
+
+
+def filter_summary(shown: int, total: int) -> str | None:
+    """Ce qu'il faut dire quand le filtre cache des chaînes, sinon `None`.
+
+    ⚠️ **Une liste filtrée qui ne le dit pas est une liste fausse.** C'est la
+    même règle que le plafond du classement (`quest_list_cap_warning`) : un
+    joueur qui cherche une chaîne absente doit pouvoir distinguer « elle
+    n'existe pas » de « je l'ai masquée moi-même il y a dix minutes ».
+
+    Le cas « aucune » a son propre message, parce qu'un arbre vide est
+    exactement ce qui se lit comme une panne.
+    """
+    if shown == total:
+        return None
+    if shown == 0:
+        return (
+            "aucune chaîne affichée : les deux cases sont décochées. "
+            "Recochez-en une pour revoir la liste."
+        )
+    chaîne = "chaîne" if shown == 1 else "chaînes"
+    return f"{shown} {chaîne} sur {total}, le reste est masqué par le filtre"
 
 
 def format_category_header(
@@ -860,6 +1023,38 @@ def format_category_header(
     total = len(chains)
     chaîne = "chaîne" if total == 1 else "chaînes"
     return f"{name}   —   {total} {chaîne}"
+
+
+#: Marge ajoutée à la largeur mesurée d'une ligne : la flèche de dépliage,
+#: l'indentation du niveau, et de quoi ne pas coller le dernier caractère au
+#: bord. Mesurée à l'œil sur la vraie fenêtre, pas calculée.
+COLUMN_PADDING: Final = 28
+
+
+def column_width(
+    widths: Sequence[int], available: int, padding: int = COLUMN_PADDING
+) -> int:
+    """La largeur à donner à la colonne de l'arbre, en pixels.
+
+    ⚠️ **Sans elle, les noms longs sont coupés en silence.** Mesuré le
+    07/08/2026 sur les 349 vraies chaînes : 12 en-têtes sur 180 dépassent les
+    394 pixels de l'arbre, la pire à 517, et
+    « [Carrefour] Les lamentations du président de la ligue des marchands »
+    se lisait « ...ligue des marc ». Un nom tronqué au milieu d'un mot ne se
+    distingue pas d'un nom qui finit là, et c'est le nom qui sert à retrouver
+    la quête dans le jeu.
+
+    Rend au minimum la place disponible, jamais moins : une colonne plus
+    étroite que l'arbre laisserait une bande vide à droite, et ferait
+    apparaître une barre de défilement horizontale qui ne sert à rien.
+
+    `widths` est en pixels, mesurés par l'appelant avec la police réelle du
+    composant. Les passer déjà mesurés est ce qui garde cette fonction pure,
+    donc vérifiable sans écran : la mesure d'une police, elle, exige Tk.
+    """
+    if not widths:
+        return available
+    return max(available, max(widths) + padding)
 
 
 def format_listed_quest(entry: ListedQuest) -> str:

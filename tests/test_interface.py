@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 
 from rubin.capture import Rect, banner_region, tracker_region
+from rubin.discord import DiscordAccount
 from rubin.interface import (
     AUTRES_CHAIN_CATEGORY,
     CLASS_CHAIN_CATEGORY,
@@ -26,16 +27,21 @@ from rubin.interface import (
     Watching,
     ZoneState,
     build_report,
+    chain_is_measured,
     chain_sections,
+    column_width,
     demo_active,
     demo_ranking,
     describe_conflict,
     describe_reading,
     describe_zone,
+    filter_chains,
+    filter_summary,
     format_category_header,
     format_chain_header,
     format_coverage,
     format_current_reference,
+    format_discord_account,
     format_duration,
     format_gap,
     format_link,
@@ -52,6 +58,7 @@ from rubin.interface import (
     format_running,
     format_search_result,
     format_upcoming_line,
+    format_update_offer,
     format_watching,
     group_chains_by_category,
     group_chains_by_game_order,
@@ -87,6 +94,7 @@ from rubin.references import (
 )
 from rubin.settings import Settings
 from rubin.upcoming import UpcomingQuest
+from rubin.updates import UpdateStatus
 
 JEU = Rect(0, 0, 2559, 1439)
 ZONES = {"le bandeau de quête": banner_region(JEU), "le panneau de suivi": tracker_region(JEU)}
@@ -738,6 +746,70 @@ class TestQuetesHorsPerimetre:
 
     def test_ne_dit_rien_quand_il_n_y_en_a_aucune(self) -> None:
         assert format_other_quests(0) is None
+
+
+class TestLargeurDeColonne:
+    """La colonne de l'arbre des chaînes, qui coupait les noms longs."""
+
+    def test_selargit_au_dela_de_la_place_disponible(self) -> None:
+        """Régression, mesuré le 07/08/2026 sur les 349 vraies chaînes : 12
+        en-têtes sur 180 dépassaient les 394 pixels de l'arbre, la pire à 517.
+        « [Carrefour] Les lamentations du président de la ligue des marchands »
+        se lisait « ...ligue des marc ». Un nom coupé au milieu d'un mot ne se
+        distingue pas d'un nom qui finit là, et c'est le nom qui sert à
+        retrouver la quête dans le jeu."""
+        assert column_width([200, 517, 300], available=394, padding=28) == 545
+
+    def test_ne_retrecit_jamais_en_deca_de_la_place_disponible(self) -> None:
+        """Une colonne plus étroite que l'arbre laisserait une bande vide à
+        droite, et ferait apparaître une barre de défilement horizontale qui
+        n'aurait rien à faire défiler."""
+        assert column_width([100, 120], available=394) == 394
+
+    def test_un_arbre_vide_prend_la_place_disponible(self) -> None:
+        # Avant la première réponse du serveur, il n'y a rien à mesurer.
+        assert column_width([], available=394) == 394
+class TestEtatDuCompteDiscord:
+    """Ce que la fenêtre écrit sous le bouton « Se connecter avec Discord »."""
+
+    def test_annonce_le_pseudonyme_une_fois_rattache(self) -> None:
+        rendu = format_discord_account(DiscordAccount(linked=True, name="maxyull"))
+        assert rendu is not None
+        texte, balise = rendu
+        assert texte == "connecté en tant que maxyull"
+        assert balise == LINK_TAGS["connecte"]
+
+    def test_ne_touche_a_rien_quand_on_ne_sait_pas(self) -> None:
+        """Régression, cas réel du 06/08/2026 : le compte de Maxime était
+        rattaché (`/v1/discord/retour` avait rendu
+        `{"rattache":true,"nom":"maxyull"}`), et la fenêtre affichait encore
+        « autorisez Rubin dans votre navigateur, puis revenez ici ».
+
+        Le correctif interroge le serveur ; l'écueil du correctif est de
+        traiter « le serveur n'a pas répondu » comme « vous n'êtes pas
+        connecté », ce qui enverrait refaire un rattachement déjà fait. `None`
+        veut dire « ne touche pas à l'étiquette », jamais « efface »."""
+        assert format_discord_account(None) is None
+        assert format_discord_account(None, waiting=True) is None
+
+    def test_laisse_la_consigne_pendant_l_autorisation(self) -> None:
+        """Régression : une seconde après le clic, le serveur répond
+        honnêtement « pas rattaché », puisque le joueur est encore en train
+        d'autoriser dans son navigateur. Écrire « pas encore connecté » à ce
+        moment-là effacerait la seule phrase qui lui dit quoi faire."""
+        assert format_discord_account(DiscordAccount(linked=False, name=None), waiting=True) is None
+
+    def test_le_dit_quand_le_compte_nest_pas_rattache_et_qu_on_n_attend_rien(self) -> None:
+        rendu = format_discord_account(DiscordAccount(linked=False, name=None))
+        assert rendu is not None
+        assert rendu[0] == "pas encore connecté"
+        assert rendu[1] == LINK_TAGS["absent"]
+
+    def test_un_rattachement_sans_nom_se_dit_sans_inventer_de_nom(self) -> None:
+        rendu = format_discord_account(DiscordAccount(linked=True, name=None))
+        assert rendu is not None
+        assert rendu[0] == "compte Discord rattaché"
+        assert "comme" not in rendu[0]
 
 
 class TestTemoinDeConnexion:
@@ -1457,13 +1529,106 @@ class TestListeParChaine:
 
         assert sections[0][1][0].samples == 7
 
-    def test_format_chain_header_accorde_le_pluriel(self) -> None:
+    def test_format_chain_header_ne_porte_que_le_nom(self) -> None:
+        """Le décompte « 1/2 mesurée » a été retiré des en-têtes le
+        07/08/2026, sur demande de Maxime : « enlève le 0/18 mesurées sur les
+        lignes mais rajoute un bouton au dessus mesuré / non mesuré ».
+
+        Il était répété sur les 349 lignes, valait presque toujours zéro tant
+        que la base est jeune, et poussait les noms longs hors de la largeur
+        de l'arbre. Le filtre porte désormais cette information, et mieux :
+        il permet d'agir dessus au lieu de la lire 349 fois."""
         chaîne = Chain(21136, (_lq(1, "Abricot"),))
         une = (ListedQuest(_lq(1, "Abricot"), 3),)
         deux = (ListedQuest(_lq(1, "Abricot"), 0), ListedQuest(_lq(2, "Amande"), 2))
 
-        assert format_chain_header(chaîne, une) == "[Calpheon] Abricot   —   1/1 mesurée"
-        assert format_chain_header(chaîne, deux) == "[Calpheon] Abricot   —   1/2 mesurée"
+        assert format_chain_header(chaîne, une) == "[Calpheon] Abricot"
+        assert format_chain_header(chaîne, deux) == "[Calpheon] Abricot"
+
+
+class TestFiltreDesChaines:
+    """Le filtre « mesurées / non mesurées », demandé le 07/08/2026."""
+
+    def _section(self, numero: int, *echantillons: int):
+        chaîne = Chain(numero, (_lq(1, "Abricot"),))
+        return (chaîne, tuple(ListedQuest(_lq(i + 1, "Abricot"), n)
+                              for i, n in enumerate(echantillons)))
+
+    def test_une_seule_mesure_suffit_a_rendre_une_chaine_mesuree(self) -> None:
+        """Le seuil est à UNE mesure, pas aux trois du classement : la
+        question posée par ce filtre n'est pas « ce temps fait-il référence »
+        mais « quelqu'un est-il déjà passé par là »."""
+        assert chain_is_measured((ListedQuest(_lq(1, "Abricot"), 1),))
+        assert not chain_is_measured((ListedQuest(_lq(1, "Abricot"), 0),))
+        assert not chain_is_measured(())
+
+    def test_les_deux_cases_cochees_rendent_tout(self) -> None:
+        # L'état de départ : un filtre part de « tout », sinon il cache des
+        # choses avant qu'on ait rien demandé.
+        sections = [self._section(1, 0, 0), self._section(2, 3)]
+        assert len(filter_chains(sections, True, True)) == 2
+
+    def test_ne_garde_que_les_mesurees(self) -> None:
+        mesuree = self._section(2, 3)
+        sections = [self._section(1, 0, 0), mesuree]
+
+        gardees = filter_chains(sections, show_measured=True, show_unmeasured=False)
+
+        assert [c.number for c, _e in gardees] == [2]
+
+    def test_ne_garde_que_les_non_mesurees(self) -> None:
+        sections = [self._section(1, 0, 0), self._section(2, 3)]
+
+        gardees = filter_chains(sections, show_measured=False, show_unmeasured=True)
+
+        assert [c.number for c, _e in gardees] == [1]
+
+    def test_les_deux_decochees_ne_rendent_rien(self) -> None:
+        """Volontairement permis : c'est un état que le joueur a demandé
+        explicitement. Le lui dire (voir `filter_summary`) vaut mieux que de
+        tout réafficher en douce, ce qui lui ferait croire que ses cases ne
+        servent à rien."""
+        sections = [self._section(1, 0), self._section(2, 3)]
+
+        assert filter_chains(sections, False, False) == ()
+
+    def test_lordre_dentree_est_conserve(self) -> None:
+        """Régression : l'ordre vient de `group_chains_by_game_order`, relevé
+        en observant le jeu. Un filtre qui le remanierait annulerait ce
+        travail sans que rien ne le signale."""
+        sections = [self._section(n, 1) for n in (21125, 21114, 21143)]
+
+        gardees = filter_chains(sections, True, True)
+
+        assert [c.number for c, _e in gardees] == [21125, 21114, 21143]
+
+
+class TestResumeDuFiltre:
+    def test_se_tait_quand_rien_nest_masque(self) -> None:
+        assert filter_summary(349, 349) is None
+
+    def test_dit_combien_de_chaines_sont_masquees(self) -> None:
+        """⚠️ Une liste filtrée qui ne le dit pas est une liste fausse. Même
+        règle que le plafond du classement : un joueur qui cherche une chaîne
+        absente doit distinguer « elle n'existe pas » de « je l'ai masquée
+        moi-même il y a dix minutes »."""
+        texte = filter_summary(12, 349)
+        assert texte is not None
+        assert "12" in texte
+        assert "349" in texte
+
+    def test_accorde_le_singulier(self) -> None:
+        texte = filter_summary(1, 349)
+        assert texte is not None
+        assert "1 chaîne sur 349" in texte
+
+    def test_le_cas_vide_a_son_propre_message(self) -> None:
+        """Un arbre vide est exactement ce qui se lit comme une panne. Il faut
+        donc dire que c'est le filtre, et comment en sortir."""
+        texte = filter_summary(0, 349)
+        assert texte is not None
+        assert "aucune chaîne" in texte
+        assert "Recochez" in texte
 
     def test_format_listed_quest_dit_jamais_mesuree(self) -> None:
         assert (
@@ -1718,3 +1883,68 @@ class TestOrdreDuJeu:
         assert format_category_header(AUTRES_CHAIN_CATEGORY, deux) == (
             f"{AUTRES_CHAIN_CATEGORY}   —   2 chaînes"
         )
+
+
+class TestOffreDeMiseAJour:
+    """Ce que l'en-tête et le bouton disent, selon l'importance de la version.
+
+    Demandé par Maxime le 07/08/2026 : trois niveaux, trois formulations.
+    """
+
+    def _statut(self, latest: str, minimum: str = "0.1.0") -> UpdateStatus:
+        return UpdateStatus("0.6.2.0", latest, minimum, "https://exemple.test/z.exe")
+
+    def test_rien_a_proposer_quand_tout_est_a_jour(self) -> None:
+        assert format_update_offer(self._statut("0.6.2.0"), "0.6.2.0") is None
+
+    def test_rien_a_proposer_quand_le_serveur_na_rien_dit(self) -> None:
+        assert format_update_offer(None, "0.6.2.0") is None
+
+    def test_rien_a_proposer_pendant_une_session(self) -> None:
+        """⚠️ Jamais pendant une mesure. Remplacer les fichiers de Rubin
+        pendant qu'un fil mesure, c'est risquer la fin d'une quête en cours
+        pour un confort de mise à jour."""
+        assert format_update_offer(self._statut("0.7.0.0"), "0.6.2.0", running=True) is None
+
+    def test_une_version_importante_se_voit_et_se_lit_comme_une_alerte(self) -> None:
+        rendu = format_update_offer(self._statut("0.7.0.0"), "0.6.2.0")
+        assert rendu is not None
+        entête, bouton, balise = rendu
+        assert "IMPORTANTE" in entête
+        assert "v0.7.0.0" in entête
+        assert "important" in bouton
+        assert balise == "alerte"
+
+    def test_une_version_secondaire_est_recommandee_sans_alarme(self) -> None:
+        rendu = format_update_offer(self._statut("0.6.3.0"), "0.6.2.0")
+        assert rendu is not None
+        entête, bouton, balise = rendu
+        assert "secondaire" in entête
+        assert balise == "moyen"
+        assert "important" not in bouton
+
+    def test_une_version_negligeable_ne_crie_pas(self) -> None:
+        rendu = format_update_offer(self._statut("0.6.2.1"), "0.6.2.0")
+        assert rendu is not None
+        entête, bouton, balise = rendu
+        assert "rien qui presse" in entête
+        assert balise == "faible"
+        assert "sans urgence" in bouton
+
+    def test_les_trois_niveaux_ne_se_ressemblent_pas(self) -> None:
+        """Trois niveaux qui donneraient le même écran ne serviraient à rien :
+        ni le texte, ni le bouton, ni la couleur ne doivent se confondre."""
+        rendus = [
+            format_update_offer(self._statut(v), "0.6.2.0")
+            for v in ("0.7.0.0", "0.6.3.0", "0.6.2.1")
+        ]
+        assert all(r is not None for r in rendus)
+        for rang in range(3):
+            assert len({r[rang] for r in rendus if r is not None}) == 3
+
+    def test_la_version_courante_apparait_toujours(self) -> None:
+        # Un joueur qui signale un problème doit pouvoir lire sa propre
+        # version sans aller la chercher ailleurs.
+        rendu = format_update_offer(self._statut("0.7.0.0"), "0.6.2.0")
+        assert rendu is not None
+        assert "v0.6.2.0" in rendu[0]

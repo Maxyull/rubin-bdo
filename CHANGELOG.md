@@ -7,8 +7,334 @@ notamment les trois versions qui évoluent séparément, sont expliquées dans
 
 ## [Non publié]
 
+## [0.6.6.1] - 2026-08-07
+
+### Retiré
+
+- **Le lien « voir ce qui est envoyé » quitte l'en-tête.** Demandé par Maxime
+  le 07/08/2026.
+
+  ⚠️ **L'onglet Envois, lui, reste.** C'est le raccourci qui part, pas la
+  transparence : les paquets réellement postés au serveur, poids et contenu,
+  restent visibles en un clic sur l'onglet. C'est ce que Maxime avait demandé
+  le 06/08 en refusant un simple lien externe, et le retirer serait un tout
+  autre changement.
+
+  `_show_envois_tab` disparaît avec le lien : plus personne ne l'appelait, et
+  une méthode morte qui a l'air de faire quelque chose est pire que pas de
+  méthode.
+
+### Confirmé
+
+- ⭐ **La relance après mise à jour marche, vérifiée par Maxime en cliquant
+  pour de vrai** sur la v0.6.6.0 : « ça marche la maj se relance bien ».
+
+  C'est la preuve qu'aucun test ne pouvait produire, et elle clôt trois
+  tentatives : retirer le `self.close` (06/08), enregistrer l'application
+  auprès du Gestionnaire de redémarrage (07/08 matin), et enfin ne plus
+  dépendre de lui du tout, solution reprise de Butin.
+
+## [0.6.6.0] - 2026-08-07
+
+### Corrigé
+
+- **La relance après une mise à jour ne dépend plus du Gestionnaire de
+  redémarrage de Windows.** Troisième tentative sur ce défaut, et la première
+  qui ne repose sur rien qu'on espère.
+
+  Les deux précédentes : retirer le `self.close` de Rubin (06/08), puis
+  appeler `RegisterApplicationRestart` (07/08 au matin), que la documentation
+  d'Inno Setup exige pour `RestartApplications`. L'appel réussissait, vérifié
+  sur le binaire distribué, et **rien ne prouvait que le Gestionnaire de
+  redémarrage relancerait pour autant**.
+
+  ⭐ **La solution vient de Butin**, le logiciel jumeau, qui a rencontré le
+  même défaut le même jour et l'a tranché le premier : le Gestionnaire de
+  redémarrage **ferme** (`CloseApplications=force`), et une ligne explicite de
+  la section `[Run]`, conditionnée à `/RELANCER`, **rouvre**. « Un mécanisme
+  qu'on peut lire, tester et voir échouer, au lieu d'un comportement du
+  système qu'on espère. »
+
+  Rubin s'aligne sur Butin plutôt que d'entretenir deux mécanismes différents
+  pour un seul problème. Demandé par Maxime le 07/08/2026 : « hésites pas à
+  demander sur le net ou à butin avant de faire une fonctionnalité qui existe
+  déjà ».
+
+  ⚠️ **Les deux mécanismes ne doivent jamais être actifs ensemble**, et un
+  test le garde : ils rouvriraient chacun leur exemplaire, et deux Rubin en
+  parallèle voudraient dire deux fils de capture sur la même session, donc la
+  même quête envoyée deux fois au serveur. C'est le seul de ces tests dont
+  l'échec produirait des données **fausses** et pas seulement une gêne.
+
+## [0.6.5.0] - 2026-08-07
+
+### Ajouté
+
+- **Le rattachement Discord se fait depuis l'en-tête**, à côté de « Rejoindre
+  le Discord ». Demandé par Maxime le 07/08/2026 : il vivait jusqu'ici au fond
+  de l'onglet Réglages, où il fallait aller le chercher.
+
+  Le bouton « Se connecter à Discord » **cède la place au nom** une fois le
+  compte rattaché : « connecté en tant que maxyull ». Les deux ne s'affichent
+  jamais ensemble, un bouton « se connecter » à côté du nom se lisant comme un
+  échec du rattachement.
+
+  Le second bouton n'a pas de fond bleu, contrairement au premier : deux
+  boutons pleins côte à côte se disputeraient le regard, et celui qui compte
+  le plus pour un nouveau venu reste « rejoindre ».
+
+  ⚠️ **Un serveur muet ne touche à aucun des deux affichages.** L'en-tête et
+  les Réglages sont commandés par le même état, donc ils ne peuvent pas se
+  contredire, et une panne de réseau ne fait pas repasser l'en-tête au bouton :
+  ce serait dire à un joueur rattaché qu'il ne l'est plus.
+
 ### Modifié
 
+- « connecté comme » devient **« connecté en tant que »**, la formulation
+  demandée.
+
+## [0.6.4.0] - 2026-08-07
+
+### Corrigé
+
+- **La mise à jour fermait Rubin et ne le relançait pas.** Signalé par Maxime
+  le 07/08/2026, en cliquant pour de vrai. Le CHANGELOG de la v0.5.9
+  annonçait pourtant ce défaut corrigé.
+
+  Il ne l'était qu'à moitié. Le correctif du 06/08 avait retiré le
+  `self.close` de Rubin, ce qui était nécessaire : le Gestionnaire de
+  redémarrage de Windows ne relance que les applications **qu'il a lui-même
+  fermées**. Mais il manquait l'autre moitié, écrite noir sur blanc dans la
+  documentation d'Inno Setup à propos de `RestartApplications` :
+
+  > for restart to work, the application needs to be using the Windows
+  > `RegisterApplicationRestart` API function
+
+  Rubin ne l'appelait **nulle part**. Windows le fermait, et n'avait aucune
+  commande de relance à jouer ensuite.
+
+  L'enregistrement se fait désormais au **démarrage** de la fenêtre, et non au
+  moment de cliquer : Windows doit connaître la commande de relance avant que
+  le Gestionnaire de redémarrage ne ferme Rubin, ce qu'il fait dès que
+  l'installateur commence.
+
+  ⚠️ **Rubin ne se relance pas après un plantage**, seulement après une mise à
+  jour (`RESTART_NO_CRASH`, `RESTART_NO_HANG` et `RESTART_NO_REBOOT` sont
+  posés). Une fenêtre qui revient toute seule après une panne cache la panne,
+  et Rubin garde justement ses pannes dans `echecs/erreurs.log` pour qu'elles
+  se voient.
+
+  La commande enregistrée est « fenetre » explicitement, jamais une ligne
+  vide qui compterait sur le défaut de l'analyseur d'arguments : ce défaut a
+  déjà été faux une fois, jusqu'à #78, où un exécutable lancé sans
+  sous-commande ouvrait le référentiel au lieu de la fenêtre.
+
+### Corrigé
+
+- **Le serveur annonçait « 0.6.3 » pour la v0.6.3.0.** Mesuré en production
+  quelques minutes après le déploiement : `deployer.sh` extrait le numéro des
+  sources avec une expression qui exigeait **exactement deux points**, et le
+  numéro venait d'en gagner un troisième.
+
+  Anodin ce jour-là, puisque les chiffres manquants valent zéro et que les
+  deux numéros se comparent égaux. **Fatal le lendemain** : une v0.6.3.1 se
+  serait annoncée « 0.6.3 » elle aussi, donc identique à ce que les joueurs
+  ont déjà, donc invisible. Tout le quatrième rang serait resté muet,
+  c'est-à-dire exactement la fonctionnalité qu'il sert.
+
+  `serveur/tests/test_deploiement.py` lit désormais l'expression **dans le
+  script** et vérifie qu'elle rend le numéro entier, y compris le vrai numéro
+  du projet à l'instant du test.
+
+## [0.6.3.0] - 2026-08-07
+
+### Ajouté
+
+- **Les mises à jour annoncent maintenant à quel point elles pressent**, en
+  trois niveaux. Demandé par Maxime le 07/08/2026.
+
+  | Niveau | Ce qui bouge | Ce qu'il faut faire |
+  |---|---|---|
+  | **importante** | la reconnaissance, ou tout ce qui change une mesure | mettre à jour, sinon vos mesures peuvent être fausses |
+  | **secondaire** | affichage, placement, confort | recommandé, pas indispensable |
+  | **négligeable** | un détail sans conséquence | rien ne presse |
+
+  L'en-tête de la fenêtre et le bouton changent de texte **et de couleur**
+  selon le niveau. Chaque phrase dit ce qu'il faut **faire**, jamais
+  seulement ce qui a changé : un joueur ne sait pas ce qu'« OCR » veut dire
+  pour lui, il sait ce que « vos mesures peuvent être fausses » veut dire.
+
+  Le but est qu'un avertissement garde sa valeur. Répéter « une version est
+  disponible » du même ton pour un changement de reconnaissance et pour un
+  mot corrigé use l'alerte : le jour où elle compte, plus personne ne la lit.
+
+### Modifié
+
+- **Le numéro de version passe à quatre nombres**,
+  `0.IMPORTANTE.SECONDAIRE.NÉGLIGEABLE`. Demandé par Maxime le 07/08/2026 :
+  « pour ajouter le dernier chiffre maj vraiment pas importante ». Les trois
+  nombres de SemVer ne distinguaient pas une correction qui change les
+  mesures d'un mot corrigé dans une infobulle.
+
+  ⚠️ **Le niveau se lit dans le numéro, et nulle part ailleurs.** Aucun champ
+  « importance » n'est servi par le serveur : un champ posé à côté du numéro
+  pourrait annoncer « mineure » sur une version qui change la reconnaissance,
+  et rien ne rattraperait la contradiction. Publier une version dont le
+  deuxième chiffre bouge **est** l'annonce.
+
+  Les versions à trois chiffres publiées avant continuent de se comparer :
+  les chiffres manquants valent zéro, donc `0.6.2` et `0.6.2.1` ne diffèrent
+  qu'au quatrième rang, ce qui est exact.
+
+- **Le barème est écrit dans `docs/versionnage.md`**, avec le gabarit des
+  annonces GitHub et Discord, parce qu'il doit être dit au même endroit que
+  la version sur les deux canaux. Un test vérifie que la doc et le code ne
+  divergent pas : ce sont les deux endroits où le barème vit, et l'annonce
+  Discord et la fenêtre diraient sinon deux choses différentes de la même
+  version.
+
+## [0.6.2] - 2026-08-07
+
+### Ajouté
+
+- **Un filtre « mesurées / non mesurées » au-dessus de la liste par chaîne.**
+  Demandé par Maxime le 07/08/2026. Deux cases, les deux cochées au départ :
+  un filtre part de « tout », sinon il cache des choses avant qu'on ait rien
+  demandé. Les décocher toutes les deux est permis et le dit en toutes
+  lettres, plutôt que de tout réafficher en douce, ce qui ferait croire que
+  les cases ne servent à rien.
+
+  ⚠️ **Une liste filtrée qui ne le dit pas est une liste fausse.** Une ligne
+  sous les cases annonce « 12 chaînes sur 349, le reste est masqué par le
+  filtre » dès que quelque chose est caché : un joueur qui cherche une chaîne
+  absente doit pouvoir distinguer « elle n'existe pas » de « je l'ai masquée
+  moi-même il y a dix minutes ». Même règle que le plafond du classement.
+
+### Modifié
+
+- **Le décompte « 0/18 mesurées » disparaît des en-têtes de chaîne**, qui ne
+  portent plus que le nom. Demandé par Maxime le 07/08/2026, en même temps
+  que le filtre. Il était répété sur les 349 lignes, valait presque toujours
+  zéro tant que la base est jeune, et poussait les noms longs hors de la
+  largeur de l'arbre. Le filtre porte désormais cette information, et mieux :
+  il permet d'agir dessus au lieu de la lire 349 fois.
+
+## [0.6.1] - 2026-08-07
+
+### Ajouté
+
+- **Rubin porte enfin son icône**, dans l'explorateur, la barre des tâches, la
+  barre de titre et sur l'installateur. Jusqu'ici, l'exécutable gardait
+  l'icône par défaut de PyInstaller et l'installateur celle d'Inno Setup :
+  Rubin ressemblait à n'importe quel programme, ce qu'un testeur voit avant
+  même de l'avoir lancé. Le dessin vient du kit visuel commun
+  (`D:\DEV\bdo\logos\kit\final`). Sept tailles dessinées dans le `.ico`, de 16
+  à 256, et c'est lui qui sert plutôt que le PNG : Tk réduisant lui-même un
+  PNG de 256 rendait le diamant illisible à 16 px, vérifié en photographiant
+  la barre de titre.
+- **Un vrai bouton « Rejoindre le Discord »**, avec le **vrai logo Discord**
+  et son bleu officiel, à la place de la ligne de texte rouge qui se perdait
+  parmi les deux autres. Demandé par Maxime le 06/08/2026 : « bien visible
+  avec l'icône Discord, pas un truc dessiné ». Une marque approximative se
+  lit comme une imitation, ce qui donne l'impression contraire de celle
+  qu'on cherche.
+
+### Corrigé
+
+- **Les noms de chaîne longs étaient coupés en silence dans la liste par
+  chaîne.** Mesuré le 07/08/2026 sur les 349 vraies chaînes : 12 en-têtes sur
+  180 dépassent les 394 pixels de l'arbre, la pire à 517, et
+  « [Carrefour] Les lamentations du président de la ligue des marchands » se
+  lisait « ...ligue des marc ». Un nom coupé au milieu d'un mot ne se
+  distingue pas d'un nom qui finit là, et c'est le nom qui sert à retrouver
+  la quête dans le jeu. Les quêtes dépliées sont pires encore, étant
+  indentées d'un niveau de plus.
+
+  L'arbre a désormais une barre de défilement horizontale, et sa colonne se
+  réajuste à chaque remplissage, ouverture de chaîne comprise. Rien n'est
+  raccourci ni abrégé : tout reste lisible, il faut seulement faire défiler.
+- **`src/rubin/interface/data` n'était déclaré nulle part dans `rubin.spec`**,
+  donc aucun fichier de ce dossier n'entrait dans l'exécutable. Trouvé le
+  06/08/2026 en fouillant l'archive construite, pas en s'en servant. Même
+  motif que `tkinter` retiré des `excludes` (#77) : un exécutable qui se
+  construit sans erreur et ne contient pas ce qu'on croit.
+
+  `tests/test_empaquetage.py` vérifie désormais que **chaque** dossier de
+  données du paquet est déclaré, donc l'oubli suivant tombera avant la
+  release et non des mois après en ouvrant un zip.
+
+- **Le bouton « Envoyer le rapport » ne pouvait rien envoyer en production**,
+  alors qu'il était la fonctionnalité phare de la v0.6.0. Mesuré le
+  07/08/2026, quelques minutes après avoir déployé cette version :
+  `POST /v1/rapport` rendait 503 pour les deux applications. Les deux
+  webhooks étaient bien posés dans le fichier de secrets depuis la veille, et
+  `serveur/deploiement/deployer.sh` n'avait **aucune ligne** pour les porter
+  jusqu'à l'unité systemd.
+
+  Rien ne le disait, et c'est le pire de l'affaire : un rapport qui ne part
+  pas ne se voit ni côté joueur, où il n'y a rien à voir, ni côté salon
+  Discord, où il n'arrive simplement rien.
+
+  Le script les transporte désormais, et **annonce leur état à voix haute**
+  pendant le déploiement, comme il le faisait déjà pour le rattachement
+  Discord. `serveur/tests/test_deploiement.py` vérifie que toute variable lue
+  par le serveur est soit transportée, soit explicitement reconnue comme
+  ayant un bon défaut : ajouter une variable oblige maintenant à trancher
+  tout de suite.
+
+### Su, et laissé tel quel
+
+- **Les deux illustrations du guide n'arrivent chez aucun joueur**, et le
+  correctif ci-dessus n'y change rien : `exemple-bandeau.png` et
+  `exemple-suivi.png` ne sont pas suivies par git du tout. `.gitignore`
+  ignore `*.png` dans tout le dépôt, exprès, parce que les captures de jeu
+  portent des pseudonymes de joueurs tiers ; seules des exceptions vérifiées
+  une par une y échappent. Le guide affiche donc son texte sans ses images,
+  sans le dire, `help.py` gardant le coup par un `chemin.is_file()`.
+
+  Les ajouter demande de vérifier d'abord qu'aucun joueur tiers n'y figure.
+  C'est une décision qui appartient à Maxime, pas au code : voir
+  `src/rubin/interface/data/LISEZ-MOI.md`.
+
+## [0.6.0] - 2026-08-06
+
+### Ajouté
+
+- **Bouton « Envoyer le rapport ».** Dans Réglages, sous Compte Discord :
+  empaquette les dernières pannes enregistrées (`echecs/erreurs.log`) et les
+  envoie au serveur, qui les relaie dans un salon Discord. Le webhook Discord
+  n'est jamais connu du logiciel distribué : c'est le serveur qui le détient
+  et relaie, pour qu'il ne puisse jamais être extrait de l'exécutable et
+  détourné pour spammer le salon. Demandé par Maxime le 06/08/2026.
+- **La fenêtre apprend enfin que le rattachement Discord a abouti.** Trouvé
+  par Maxime le 06/08/2026 en se connectant pour de vrai : son compte était
+  rattaché, le serveur avait rendu `{"rattache":true,"nom":"maxyull"}`, et la
+  fenêtre affichait toujours « autorisez Rubin dans votre navigateur, puis
+  revenez ici ». Le rattachement se termine **hors du logiciel**, dans le
+  navigateur : Discord renvoie le joueur vers le serveur, pas vers nous, et
+  rien ne prévenait la fenêtre. Elle affiche maintenant « connecté comme
+  maxyull », au lancement comme après un clic, en interrogeant la nouvelle
+  route `GET /v1/discord/compte` (pseudonyme seul, jamais l'identifiant
+  Discord).
+
+  ⚠️ **Un serveur muet ne se lit pas « pas connecté ».** Trois états, jamais
+  deux : rattaché, pas rattaché, et **on ne sait pas**. Une panne de réseau,
+  ou un serveur d'une version antérieure à cette route, laissent l'étiquette
+  intacte plutôt que d'envoyer un joueur déjà rattaché refaire un
+  rattachement qui a marché. Même principe que partout ici : rater une
+  information donne un écran incomplet, en inventer une donne un écran faux.
+
+### Modifié
+
+- **« Toutes les quêtes par chaîne » suit maintenant l'ordre réel du jeu**,
+  et non plus l'ordre alphabétique. Relevé en observant l'écran de Maxime
+  (panneau « Principales » du journal, défilé en entier) : Balenos,
+  Serendia, Calpheon, Mediah, Valencia, Kamasylvia, Drieghan, O'dyllita,
+  Abyss One, Terre du matin radieux, Ulukita, Edania, dans cet ordre. 178
+  des 349 chaînes tombent dans cet ordre confirmé ; les 110 restantes, sans
+  région connue ou avec une région jamais vue en jeu, vont dans un nouvel
+  onglet replié « Autres chaînes (position non confirmée) » plutôt que
+  d'être placées au hasard.
 - **« Toutes les quêtes par chaîne » passe avant « les plus rapides ».**
   Demandé par Maxime le 06/08/2026 : la liste par chaîne est déjà utile avec
   une seule mesure, le classement exige trois mesures par quête et reste
@@ -25,6 +351,19 @@ notamment les trois versions qui évoluent séparément, sont expliquées dans
 - Vérifié à cette occasion que la liste ne contient déjà **que** des quêtes
   principales (`Catalog.chains` filtre sur `KIND_MAIN` depuis le début) :
   pas de séparation « Principales »/« Autres » à faire.
+
+### Corrigé
+
+- **Le bouton « Envoyer le rapport » n'aurait rien envoyé du tout.** Les deux
+  salons de rapports (`#rubin-bugs` et `#butin-bugs`) sont des **forums**, et
+  un webhook de forum refuse un message qui n'ouvre pas de fil : `POST
+  {"content": ...}` seul rend 400, code 220001. Mesuré contre l'API réelle
+  par la session `discord-bdo` le 06/08/2026, sur les deux webhooks, avant
+  que le premier rapport n'ait été envoyé. Chaque rapport ouvre désormais son
+  propre fil, nommé `🐛 {application} — {joueur}`. Le nom de fil est un
+  argument **obligatoire** de `send_report`, sans valeur par défaut : comme
+  cette fonction ne lève jamais, un oubli serait ressorti dans le seul
+  journal du serveur, et le joueur aurait vu son rapport partir dans le vide.
 
 ## [0.5.9] - 2026-08-06
 

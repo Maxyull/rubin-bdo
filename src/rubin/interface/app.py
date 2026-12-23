@@ -19,6 +19,7 @@ intervalle régulier depuis le bon fil.
 
 from __future__ import annotations
 
+import contextlib
 import queue
 import tempfile
 import threading
@@ -28,6 +29,7 @@ import webbrowser
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 from typing import Any, Final
 
@@ -43,6 +45,7 @@ from ..capture import (
     find_game_window,
     tracker_region,
 )
+from ..discord import DiscordAccount, fetch_account
 from ..history import personal_best
 from ..notes import load_notes, save_note
 from ..placement import choose, conflicts
@@ -61,6 +64,7 @@ from .presentation import (
     CLASS_CHAIN_CATEGORY,
     COVERAGE_TAGS,
     DEMO_BANNER,
+    DISCORD_WAITING,
     LOCKED_WHILE_MEASURING,
     QUEST_LIST_LIMIT,
     REPORT_LOG_CHARS,
@@ -69,15 +73,19 @@ from .presentation import (
     ZoneState,
     build_report,
     chain_sections,
+    column_width,
     demo_active,
     demo_ranking,
     describe_conflict,
     describe_reading,
     describe_zone,
+    filter_chains,
+    filter_summary,
     format_category_header,
     format_chain_header,
     format_coverage,
     format_current_reference,
+    format_discord_account,
     format_duration,
     format_gap,
     format_link,
@@ -93,6 +101,7 @@ from .presentation import (
     format_running,
     format_search_result,
     format_upcoming_line,
+    format_update_offer,
     format_watching,
     group_chains_by_category,
     group_chains_by_game_order,
@@ -142,6 +151,38 @@ UPDATE_POLL_MS: Final = 5 * 60 * 1000
 
 #: Le Discord du projet, demandé par Maxime le 06/08/2026.
 DISCORD_URL: Final = "https://discord.gg/qCuvN2Zna7"
+
+#: L'indentation d'un niveau de l'arbre, en pixels. C'est le défaut de
+#: `ttk.Treeview` : il n'est pas lisible depuis le composant, donc recopié
+#: ici plutôt que deviné à chaque usage. Sert à `_fit_chain_column`, qui
+#: doit compter l'indentation dans la largeur d'une ligne dépliée.
+TREE_INDENT: Final = 20
+#: Le dossier des images de la fenêtre.
+#:
+#: ⚠️ Tout fichier posé ici doit être déclaré dans `donnees`, au début de
+#: `empaquetage/rubin.spec`, sans quoi il ne sera **pas** dans l'exécutable.
+#: Le dossier entier y a manqué jusqu'au 06/08/2026 : voir le commentaire à cet
+#: endroit, et `tests/test_empaquetage.py` qui le vérifie désormais.
+DATA: Final = Path(__file__).parent / "data"
+
+#: Le blurple officiel de Discord, et sa variante au survol. Ce sont les
+#: couleurs de Discord, pas celles du thème de Rubin, et c'est voulu : ce
+#: bouton doit se repérer sans être lu.
+DISCORD_BLURPLE: Final = "#5865F2"
+DISCORD_BLURPLE_SURVOL: Final = "#4752C4"
+#: Cadence à laquelle on redemande au serveur si le rattachement Discord a
+#: abouti, après un clic sur « Se connecter avec Discord ». Le joueur est
+#: parti dans son navigateur ; rien ne nous prévient de son retour, et une
+#: fenêtre qui n'apprend jamais la réussite est exactement le défaut que
+#: Maxime a rencontré le 06/08/2026.
+DISCORD_POLL_MS: Final = 3 * 1000
+
+#: Au-delà, on cesse de demander. Autoriser une application Discord prend une
+#: poignée de secondes ; passé trois minutes, le joueur a fermé l'onglet, ou
+#: renoncé, et continuer à interroger le serveur indéfiniment pour un geste
+#: abandonné ne rendrait service à personne. Le bouton reste là, un second
+#: clic relance une fenêtre d'attente neuve.
+DISCORD_POLL_LIMIT_MS: Final = 3 * 60 * 1000
 
 #: L'iid Tk de la catégorie « Renaissance et Éveil », fixe et distinct de
 #: tout `str(chain.number)` : un numéro de chaîne est toujours numérique,
@@ -289,6 +330,17 @@ class RubinApp:
         #: redemander : voir `_show_update_status`.
         self._update_status: UpdateStatus | None = None
 
+        #: La police de l'arbre des chaînes, construite au premier besoin.
+        #: Voir `_tree_font`.
+        self._police_arbre: tkfont.Font | None = None
+        #: Vrai entre le clic sur « Se connecter avec Discord » et la fin de
+        #: la fenêtre d'attente : le joueur est parti autoriser dans son
+        #: navigateur. Sert à ne pas écraser la consigne `DISCORD_WAITING`
+        #: par un « pas encore connecté » à la première réponse négative,
+        #: qui arrive une seconde après le clic. Voir
+        #: `format_discord_account`.
+        self._discord_attente = False
+
         self.root = tk.Tk()
         self.root.title("Rubin, chronomètre de quêtes")
         self.root.minsize(*WINDOW_SIZE)
@@ -298,15 +350,68 @@ class RubinApp:
         # L'habillage d'abord : les composants créés ensuite en héritent, alors
         # qu'appliquer un style après coup en laisse toujours un au gris natif.
         apply_theme(self.root)
+        self._load_icons()
         self._build_header()
         self._build_tabs()
         self._apply_window_style()
         self._place_beside_the_game()
         self._ask_server()
         self._poll_for_update()
+        self._ask_discord_account()
         self.root.after(REFRESH_MS, self._drain)
 
     # ------------------------------------------------------------------ mise en place
+
+    def _load_icons(self) -> None:
+        """Charge les images de la fenêtre, et pose celle de l'application.
+
+        Appelée après `tk.Tk()` et avant `_build_header` : une `PhotoImage`
+        exige qu'un interpréteur Tk existe déjà, et l'en-tête a besoin du logo
+        Discord au moment où il construit son bouton.
+
+        ⚠️ **Les images sont gardées sur l'instance**, comme partout ailleurs
+        ici : Tk ne retient pas les siennes, et une image ramassée par le
+        collecteur laisse un bouton vide sans lever la moindre erreur.
+
+        ⚠️ **Une image manquante ne fait rien tomber.** Un exécutable
+        antérieur au 06/08/2026 ne contient pas ce dossier du tout (voir
+        `DATA`), et une fenêtre qui refuserait de s'ouvrir faute d'icône
+        échangerait un défaut cosmétique contre une panne. `iconphoto` sur
+        `True` vaut pour cette fenêtre et toutes celles qu'elle ouvrira
+        ensuite, guide compris.
+        """
+        self._discord_logo = self._image("discord-logo.png")
+
+        # ⚠️ Le `.ico` et non un PNG, alors que `iconphoto` accepterait le
+        # second : le `.ico` porte sept tailles **dessinées** (16 à 256) et
+        # Windows prend celle qui convient à chaque endroit, tandis
+        # qu'`iconphoto` laisse Tk réduire lui-même une image de 256.
+        # Photographié le 06/08/2026 : le diamant était illisible dans la
+        # barre de titre tant que Tk s'en chargeait.
+        #
+        # Pas de repli en PNG pour les autres systèmes : Rubin lit l'écran
+        # d'un jeu Windows, il n'y a pas d'autre système. Un chemin de repli
+        # que rien n'emprunte est du code mort, et ce projet en a déjà payé
+        # un (la table de zones de #58, construite et jamais appelée).
+        icone = DATA / "rubin.ico"
+        if not icone.is_file():
+            return
+        # Une icône est un confort : elle ne doit jamais empêcher la fenêtre
+        # de s'ouvrir.
+        with contextlib.suppress(tk.TclError):
+            self.root.iconbitmap(default=str(icone))  # type: ignore[no-untyped-call]
+
+    def _image(self, nom: str) -> tk.PhotoImage | None:
+        """Une image du dossier `data`, ou `None` si elle n'est pas là."""
+        chemin = DATA / nom
+        if not chemin.is_file():
+            return None
+        try:
+            return tk.PhotoImage(file=str(chemin))
+        except tk.TclError:  # pragma: pas de couverture
+            # Fichier présent mais illisible : même arbitrage que ci-dessus,
+            # on se passe de l'image plutôt que d'empêcher la fenêtre.
+            return None
 
     def _build_header(self) -> None:
         """Le bandeau du haut : ce qu'on lit sans quitter le jeu des yeux.
@@ -358,27 +463,82 @@ class RubinApp:
         )
         self._lien.pack(anchor="w", pady=(4, 0))
 
-        # L'adresse elle-même n'est plus écrite en toutes lettres dans
-        # `_lien` (demandé par Maxime le 06/08/2026). Ce lien-ci n'ouvre plus
-        # une page à lire, mais l'onglet Envois : montrer les paquets réels,
-        # poids et contenu, plutôt qu'une description de ce qu'ils
-        # contiennent. Revu le 06/08/2026, voir `_build_envois`.
-        self._voir_envois = ttk.Label(
-            cadre, text="voir ce qui est envoyé", foreground=COLORS["accent"],
-            background=COLORS["fond"], font=(FAMILY, 9), cursor="hand2",
-        )
-        self._voir_envois.pack(anchor="w")
-        self._voir_envois.bind("<Button-1>", self._show_envois_tab)
+        # ⛔ Le lien « voir ce qui est envoyé » a été retiré de l'en-tête le
+        # 07/08/2026, sur demande de Maxime.
+        #
+        # ⚠️ **L'onglet Envois, lui, reste** : c'est le raccourci qui part, pas
+        # la transparence. Les paquets réellement postés au serveur, poids et
+        # contenu, restent visibles en un clic sur l'onglet, et c'est ce que
+        # Maxime avait demandé le 06/08 en refusant un simple lien externe.
+        # Retirer l'onglet serait un tout autre changement, et il faudrait le
+        # lui demander.
 
-        # Le Discord du projet. Demandé par Maxime le 06/08/2026 : un lien
-        # depuis la fenêtre elle-même, pas seulement depuis le dépôt.
-        self._discord_lien = ttk.Label(
-            cadre, text="rejoindre le Discord", foreground=COLORS["accent"],
-            background=COLORS["fond"], font=(FAMILY, 9), cursor="hand2",
+        # Le Discord du projet. Un vrai bouton depuis le 06/08/2026, et non
+        # plus une ligne de texte rouge parmi trois autres : Maxime ne le
+        # voyait pas. Il porte le VRAI logo Discord, celui que tout le monde
+        # reconnaît sans lire, jamais un dessin qui lui ressemble : une marque
+        # approximative se lit comme une imitation, ce qui donne exactement
+        # l'impression contraire de celle qu'on cherche.
+        # Les deux boutons Discord côte à côte, demandés par Maxime le
+        # 07/08/2026 : « à côté rejoindre le discord ajoute se connecter à
+        # discord et met connecté en tant que ». Le rattachement vivait
+        # jusqu'ici au fond de l'onglet Réglages, où il fallait aller le
+        # chercher.
+        rangee_discord = ttk.Frame(cadre)
+        rangee_discord.pack(anchor="w", pady=(6, 0))
+
+        self._discord_bouton = tk.Button(
+            rangee_discord,
+            text="  Rejoindre le Discord",
+            image=self._discord_logo or "",
+            compound="left",
+            command=lambda: webbrowser.open(DISCORD_URL),
+            # Le blurple officiel de Discord. Le bouton doit se voir du premier
+            # coup d'œil, donc il ne prend pas la couleur du thème.
+            background=DISCORD_BLURPLE,
+            activebackground=DISCORD_BLURPLE_SURVOL,
+            foreground="#ffffff",
+            activeforeground="#ffffff",
+            font=(FAMILY, 9, "bold"),
+            relief="flat",
+            borderwidth=0,
+            cursor="hand2",
+            padx=10,
+            pady=5,
         )
-        self._discord_lien.pack(anchor="w")
-        self._discord_lien.bind(
-            "<Button-1>", lambda _e: webbrowser.open(DISCORD_URL)
+        self._discord_bouton.pack(side="left")
+
+        # Le second bouton, celui du rattachement de compte. Même dessin que
+        # le premier mais SANS le fond blurple : deux boutons pleins côte à
+        # côte se disputeraient le regard, et celui qui compte le plus pour un
+        # nouveau venu reste « rejoindre ».
+        #
+        # ⚠️ Il s'efface une fois le compte rattaché, remplacé par le nom :
+        # un bouton « se connecter » à côté de « connecté en tant que Maxyull »
+        # se lirait comme un échec du rattachement.
+        self._discord_connexion = tk.Button(
+            rangee_discord,
+            text="Se connecter à Discord",
+            command=self.link_discord,
+            background=COLORS["carte"],
+            activebackground=COLORS["bordure"],
+            foreground=COLORS["texte"],
+            activeforeground=COLORS["texte"],
+            font=(FAMILY, 9),
+            relief="flat",
+            borderwidth=0,
+            cursor="hand2",
+            padx=10,
+            pady=5,
+        )
+        self._discord_connexion.pack(side="left", padx=(8, 0))
+
+        #: Le nom du compte rattaché, à la place du bouton de connexion.
+        #: Vide tant qu'on ne sait pas : voir `_show_discord_account`, et
+        #: surtout `format_discord_account`, qui distingue « pas rattaché »
+        #: de « on ne sait pas ».
+        self._discord_nom = ttk.Label(
+            rangee_discord, text="", style="Faible.TLabel", anchor="w"
         )
 
         # Le bouton de mise à jour, invisible tant qu'aucune n'est connue.
@@ -721,15 +881,59 @@ class RubinApp:
         )
         self._chains_avertissement.pack(fill="x", padx=12)
 
+        # Le filtre, demandé par Maxime le 07/08/2026 en même temps que le
+        # retrait du décompte des en-têtes : « enlève le 0/18 mesurées sur les
+        # lignes mais rajoute un bouton au dessus mesuré / non mesuré ».
+        #
+        # Deux cases plutôt qu'un choix exclusif, et les deux cochées au
+        # départ : un filtre part de « tout », sinon il cache des choses avant
+        # qu'on ait rien demandé. Les décocher toutes les deux est permis, et
+        # dit (voir `filter_summary`) : réafficher tout en douce ferait croire
+        # que les cases ne servent à rien.
+        filtre = ttk.Frame(dedans)
+        filtre.pack(fill="x", padx=12, pady=(6, 0))
+        self._voir_mesurees = tk.BooleanVar(value=True)
+        self._voir_non_mesurees = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            filtre, text="mesurées", variable=self._voir_mesurees,
+            command=self._refresh_chains,
+        ).pack(side="left")
+        ttk.Checkbutton(
+            filtre, text="non mesurées", variable=self._voir_non_mesurees,
+            command=self._refresh_chains,
+        ).pack(side="left", padx=(14, 0))
+        self._chains_filtre_etat = ttk.Label(
+            dedans, text="", style="Faible.TLabel", anchor="w",
+            justify="left", wraplength=400,
+        )
+        self._chains_filtre_etat.pack(fill="x", padx=12)
+
         cadre = ttk.Frame(dedans)
         cadre.pack(fill="both", expand=True, padx=12, pady=(4, 12))
         # `show="tree"` : pas de colonne supplémentaire ni d'en-tête, une
         # seule colonne d'arbre comme le veut cette liste.
         self._chains = ttk.Treeview(cadre, show="tree", height=14, selectmode="none")
         barre = ttk.Scrollbar(cadre, orient="vertical", command=self._chains.yview)
-        self._chains.configure(yscrollcommand=barre.set)
-        self._chains.pack(side="left", fill="both", expand=True)
-        barre.pack(side="right", fill="y")
+        # ⚠️ Une barre HORIZONTALE aussi, depuis le 07/08/2026. Mesuré sur les
+        # 349 vraies chaînes : 12 en-têtes sur 180 sont plus larges que
+        # l'arbre, et « [Carrefour] Les lamentations du président de la ligue
+        # des marchands » se lisait « ...ligue des marc ». Un nom coupé au
+        # milieu d'un mot ne se distingue pas d'un nom qui finit là, et c'est
+        # ce nom qui sert à retrouver la quête dans le jeu.
+        barre_h = ttk.Scrollbar(cadre, orient="horizontal", command=self._chains.xview)
+        self._chains.configure(yscrollcommand=barre.set, xscrollcommand=barre_h.set)
+        # `stretch=False` est ce qui rend le défilement horizontal possible :
+        # une colonne étirée épouse la largeur du composant, donc ne dépasse
+        # jamais, donc `xview` n'a rien à faire défiler. La largeur elle-même
+        # est recalculée à chaque remplissage, voir `_fit_chain_column`.
+        self._chains.column("#0", stretch=False)
+        # `grid` et non `pack` : trois composants sur deux axes, ce que `pack`
+        # ne sait pas placer sans cadres imbriqués supplémentaires.
+        self._chains.grid(row=0, column=0, sticky="nsew")
+        barre.grid(row=0, column=1, sticky="ns")
+        barre_h.grid(row=1, column=0, sticky="ew")
+        cadre.rowconfigure(0, weight=1)
+        cadre.columnconfigure(0, weight=1)
         # Les mêmes trois balises que partout ailleurs dans ce projet : voir
         # `_tag_for` et la légende de l'onglet Session. Aucune couleur neuve.
         for balise in COVERAGE_TAGS:
@@ -936,9 +1140,6 @@ class RubinApp:
             self._zone_readings[clé] = lecture
 
         self.refresh_zones()
-
-    def _show_envois_tab(self, _event: object = None) -> None:
-        self._carnet.select(self._envois)  # type: ignore[no-untyped-call]
 
     def _build_envois(self) -> None:
         """L'onglet Envois : les paquets réellement envoyés au serveur, en clair.
@@ -1455,6 +1656,94 @@ class RubinApp:
         threading.Thread(target=demander, daemon=True).start()
         self.root.after(UPDATE_POLL_MS, self._poll_for_update)
 
+    def _ask_discord_account(self) -> None:
+        """Demande au serveur si ce joueur est rattaché, sur un fil séparé.
+
+        Appelée au lancement, puis en boucle après un clic sur le bouton :
+        voir `_poll_discord_account`. Au lancement parce qu'un joueur qui
+        s'est rattaché lors d'une session précédente doit voir son état, pas
+        un bouton qui laisse croire qu'il n'a jamais rien fait.
+
+        Sur un fil, comme `check_for_update` : l'identité se lit sur le
+        disque et la requête peut prendre cinq secondes, deux choses qu'on ne
+        fait pas dans le fil de Tk sous peine de figer la fenêtre.
+        """
+        server = self._server
+        if not server:
+            return
+        home = self._home
+
+        def demander() -> None:
+            try:
+                identity = PlayerIdentity.load_or_create(home / "identite")
+            except OSError:  # pragma: pas de couverture
+                # Sans identifiant, il n'y a pas de question à poser. Se taire
+                # plutôt que d'annoncer un état qu'on n'a pas pu vérifier.
+                return
+            self.publish("discord", fetch_account(server, identity.value))
+
+        threading.Thread(target=demander, daemon=True).start()
+
+    def _poll_discord_account(self, remaining_ms: int = DISCORD_POLL_LIMIT_MS) -> None:
+        """Redemande l'état du rattachement jusqu'à ce qu'il aboutisse.
+
+        Le rattachement se termine **hors du logiciel**, dans le navigateur :
+        Discord renvoie le joueur vers le serveur, pas vers nous, et rien ne
+        nous prévient. Sans ce sondage, la fenêtre reste indéfiniment sur
+        « autorisez Rubin dans votre navigateur », y compris quand tout a
+        parfaitement marché. C'est ce qui est arrivé à Maxime le 06/08/2026,
+        sur un compte pourtant rattaché pour de vrai.
+
+        S'arrête dès que le compte est rattaché (`_discord_attente` retombe
+        dans `_show_discord_account`), et de toute façon au bout de
+        `DISCORD_POLL_LIMIT_MS`.
+        """
+        if not self._discord_attente or self._stop.is_set():
+            return
+        self._ask_discord_account()
+        if remaining_ms <= 0:
+            self._discord_attente = False
+            return
+        self.root.after(
+            DISCORD_POLL_MS,
+            lambda: self._poll_discord_account(remaining_ms - DISCORD_POLL_MS),
+        )
+
+    def _show_discord_account(self, account: DiscordAccount | None) -> None:
+        """Écrit l'état du compte Discord, ou laisse l'étiquette tranquille.
+
+        `format_discord_account` rend `None` dans les deux cas où écrire
+        serait mentir, voir sa docstring. Ici, `None` veut donc dire « ne
+        touche à rien », jamais « efface ».
+        """
+        if account is not None and account.linked:
+            # Abouti : plus rien à attendre, le sondage peut cesser.
+            self._discord_attente = False
+        rendu = format_discord_account(account, waiting=self._discord_attente)
+        if rendu is None:
+            return
+        texte, balise = rendu
+        self._discord_etat.config(text=texte, foreground=COLORS[balise])
+
+        # L'en-tête, depuis le 07/08/2026 : le bouton de connexion cède la
+        # place au nom une fois le compte rattaché. Les deux ne s'affichent
+        # jamais ensemble, et c'est le même état qui les commande, donc ils ne
+        # peuvent pas se contredire.
+        #
+        # ⚠️ Rien n'est touché quand `format_discord_account` rend `None`,
+        # c'est-à-dire quand on ne sait pas : le `return` ci-dessus s'en charge
+        # pour les deux endroits à la fois. Un en-tête qui repasserait au
+        # bouton sur une panne de réseau dirait à un joueur rattaché qu'il ne
+        # l'est plus.
+        nom = account.display_name if account is not None else None
+        if nom is not None:
+            self._discord_connexion.pack_forget()
+            self._discord_nom.config(text=texte, foreground=COLORS[balise])
+            self._discord_nom.pack(side="left", padx=(10, 0))
+        else:
+            self._discord_nom.pack_forget()
+            self._discord_connexion.pack(side="left", padx=(8, 0))
+
     def _search_changed(self, *_arguments: object) -> None:
         """Refiltre le catalogue à chaque frappe, sans aucun réseau.
 
@@ -1600,9 +1889,32 @@ class RubinApp:
         if ranked == self._chains_ranked:
             return
         self._chains_ranked = ranked
+        self._refresh_chains()
+
+    def _refresh_chains(self) -> None:
+        """Reconstruit l'arbre à partir de la dernière réponse connue.
+
+        Séparée de `_show_chains` depuis le 07/08/2026, parce que le filtre
+        « mesurées / non mesurées » doit pouvoir refaire l'arbre **sans**
+        nouvelle réponse du serveur : cocher une case ne justifie pas une
+        requête, la matière est déjà là.
+
+        `_chains_ranked` à `None` veut dire que le serveur n'a encore rien
+        dit. Cliquer sur une case à ce moment-là ne doit rien faire, surtout
+        pas vider un arbre déjà vide en affichant un message de filtre qui
+        laisserait croire que les cases masquent quelque chose.
+        """
+        ranked = self._chains_ranked
+        if self._catalog is None or ranked is None:
+            return
         sections = chain_sections(
             self._catalog, self._settings.language, samples_by_quest(ranked)
         )
+        total = len(sections)
+        sections = filter_chains(
+            sections, self._voir_mesurees.get(), self._voir_non_mesurees.get()
+        )
+        self._chains_filtre_etat.config(text=filter_summary(len(sections), total) or "")
         classes, scénario = group_chains_by_category(sections)
         ordonnées, autres = group_chains_by_game_order(scénario)
         self._chain_sections = {
@@ -1650,6 +1962,60 @@ class RubinApp:
                 str(chain.number) for chain, _entrées in autres
             )
 
+        self._fit_chain_column()
+
+    def _tree_font(self) -> tkfont.Font:
+        """La police réelle de l'arbre, pour mesurer la largeur d'une ligne.
+
+        ⚠️ **`Style.lookup` rend une DESCRIPTION, pas un nom de police.** Ici,
+        `{Segoe UI} 10`, que `tkfont.nametofont` refuse : « named font
+        {Segoe UI} 10 does not already exist ». `tkfont.Font(font=...)`, lui,
+        accepte les deux formes.
+
+        L'erreur n'est apparue qu'en lançant la vraie fenêtre le 07/08/2026 :
+        les tests, `ruff` et `mypy` passaient tous, et la colonne restait à sa
+        largeur par défaut de 200 pixels. `_show_chains` tourne dans un rappel
+        Tk, qui imprime la trace et poursuit : rien ne s'arrêtait, rien ne
+        remontait, la fonctionnalité était simplement absente.
+
+        Gardée sur l'instance : un objet de police par remplissage, et
+        l'arbre se remplit à chaque ouverture de chaîne.
+        """
+        if self._police_arbre is None:
+            description = ttk.Style().lookup("Treeview", "font") or "TkDefaultFont"
+            self._police_arbre = tkfont.Font(font=description)
+        return self._police_arbre
+
+    def _fit_chain_column(self) -> None:
+        """Élargit la colonne de l'arbre à ce qu'elle doit vraiment montrer.
+
+        Appelée après chaque remplissage, y compris à l'ouverture d'une
+        chaîne : ses quêtes sont plus longues que son en-tête, et elles
+        arrivent après coup (voir `_chains_open`). Une largeur calculée une
+        seule fois, au départ, recouperait donc tout ce qui se déplie ensuite.
+
+        Ne mesure que les nœuds **posés**, jamais les 3 924 quêtes du
+        catalogue : l'arbre est justement construit pour ne pas les porter
+        toutes, et les mesurer ici annulerait ce gain.
+
+        Le calcul lui-même est dans `column_width`, donc vérifiable sans
+        écran. Ici, seule la mesure de la police exige Tk.
+        """
+        police = self._tree_font()
+        largeurs: list[int] = []
+
+        def parcourir(parent: str, profondeur: int) -> None:
+            for iid in self._chains.get_children(parent):
+                texte = str(self._chains.item(iid, "text"))
+                if texte:
+                    largeurs.append(police.measure(texte) + profondeur * TREE_INDENT)
+                parcourir(iid, profondeur + 1)
+
+        parcourir("", 0)
+        self._chains.column(
+            "#0", width=column_width(largeurs, self._chains.winfo_width())
+        )
+
     def _insert_chain_node(
         self, parent: str, chain: Chain, entrées: tuple[ListedQuest, ...]
     ) -> None:
@@ -1684,6 +2050,7 @@ class RubinApp:
                 chain, entrées = self._chain_sections[membre]
                 self._insert_chain_node(iid, chain, entrées)
             self._chains_loaded.add(iid)
+            self._fit_chain_column()
             return
         if iid not in self._chain_sections:
             return
@@ -1702,7 +2069,9 @@ class RubinApp:
             # la fiche de recherche individuelle. Voir `_go_to_ranking`.
             self._chains.tag_bind(tag_lien, "<Button-1>", self._go_to_ranking(entrée.quest))
         self._chains_loaded.add(iid)
-        self._chains_loaded.add(iid)
+        # Les quêtes qui viennent d'arriver sont plus longues que l'en-tête de
+        # leur chaîne : la colonne se réajuste sur ce qui est réellement posé.
+        self._fit_chain_column()
 
     def _help(self, which: str) -> Callable[[], None]:
         """Ouvre l'exemple de ce que cette zone doit contenir."""
@@ -1909,6 +2278,8 @@ class RubinApp:
             self._autres.config(text=format_other_quests(int(charge)) or "")
         elif genre == "lien":
             self._show_link(charge)
+        elif genre == "discord":
+            self._show_discord_account(charge)
         elif genre == "maj":
             self._show_update_status(charge)
         elif genre == "maj_echouee":
@@ -2007,15 +2378,18 @@ class RubinApp:
         """
         self._update_status = status
         en_session = self._engine is not None and self._engine.running
-        if status is None or not status.outdated or en_session:
+        offre = format_update_offer(status, __version__, running=en_session)
+        if offre is None:
             self._maj_bouton.pack_forget()
-            self._rubin_titre.config(text=f"RUBIN v{__version__}")
+            self._rubin_titre.config(text=f"RUBIN v{__version__}", foreground=COLORS["accent"])
             return
-        self._maj_bouton.config(text=f"Mettre à jour ({status.latest})", state="normal")
+        entête, libellé, balise = offre
+        self._maj_bouton.config(text=libellé, state="normal")
         self._maj_bouton.pack(anchor="w", pady=(4, 0))
-        self._rubin_titre.config(
-            text=f"RUBIN v{__version__}   —   mise à jour disponible : v{status.latest}"
-        )
+        # La couleur porte le niveau autant que le texte : une mise à jour
+        # importante doit se repérer sans être lue, et une négligeable ne doit
+        # pas crier. Voir `UPDATE_TAGS`.
+        self._rubin_titre.config(text=entête, foreground=COLORS[balise])
 
     def _install_update(self) -> None:
         """Télécharge l'installateur et le lance, dans un fil.
@@ -2516,9 +2890,12 @@ class RubinApp:
             return
 
         webbrowser.open(adresse)
-        self._discord_etat.config(
-            text="autorisez Rubin dans votre navigateur, puis revenez ici"
-        )
+        self._discord_etat.config(text=DISCORD_WAITING, foreground=COLORS["faible"])
+        # Le rattachement se termine dans le navigateur, pas ici : sans ce
+        # sondage, cette consigne resterait affichée pour toujours, y compris
+        # une fois le compte rattaché. Voir `_poll_discord_account`.
+        self._discord_attente = True
+        self._poll_discord_account()
 
     def _read_crash_log(self, max_chars: int) -> str:
         """Les derniers caractères de `echecs/erreurs.log`, ou une chaîne vide.

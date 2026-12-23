@@ -44,7 +44,13 @@ where = ["src"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-q --strict-markers --strict-config"
-filterwarnings = ["error"]
+filterwarnings = [
+  "error",
+  # Python 3.10 : la dernière version de fastapi qui le gère (0.162.5) importe
+  # `opentelemetry._logs`, déprécié par opentelemetry 1.46. Rien à corriger chez
+  # nous, et les versions suivantes de fastapi, réservées à 3.11+, passent.
+  "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning",
+]
 
 [tool.ruff]
 line-length = 100
